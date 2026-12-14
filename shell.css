@@ -1,0 +1,17 @@
+:root { color-scheme: light dark; --sh-bg: #F4F6FB; --sh-card: #fff; --sh-text: #172033; --sh-muted: #5B6578; --sh-accent: #2F6FE0; --sh-err: #C2410C; }
+@media (prefers-color-scheme: dark) { :root { --sh-bg: #0B1020; --sh-card: #141A2C; --sh-text: #E8ECF5; --sh-muted: #9AA4B8; --sh-accent: #74A7FF; --sh-err: #FB923C; } }
+html, body { margin: 0; background: var(--sh-bg); color: var(--sh-text); font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif; -webkit-text-size-adjust: 100%; }
+#shell { min-height: 100vh; min-height: 100dvh; display: flex; align-items: center; justify-content: center; padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); box-sizing: border-box; }
+#shell[hidden] { display: none; }
+#shell .card { width: 100%; max-width: 380px; background: var(--sh-card); border-radius: 20px; padding: 28px 22px; box-shadow: 0 10px 30px rgba(16,24,40,0.08); display: flex; flex-direction: column; gap: 12px; box-sizing: border-box; }
+#shell .logo { width: 64px; height: 64px; border-radius: 15px; align-self: center; }
+#shell h1 { margin: 0; text-align: center; font-size: 22px; }
+#shell p { margin: 0; line-height: 1.45; }
+#shell .small, #shell .tip { font-size: 13px; color: var(--sh-muted); }
+#shell .tip { background: rgba(47,111,224,0.1); padding: 10px 12px; border-radius: 12px; color: var(--sh-text); }
+#shell .err { color: var(--sh-err); font-size: 14px; }
+#shell label { display: flex; flex-direction: column; gap: 6px; font-size: 13px; font-weight: 600; color: var(--sh-muted); }
+#shell input { font: inherit; font-size: 16px; padding: 12px; border-radius: 12px; border: 1px solid rgba(127,127,127,0.35); background: transparent; color: var(--sh-text); }
+#shell .btn { font: inherit; font-size: 16px; font-weight: 600; padding: 13px; border-radius: 12px; border: 0; background: var(--sh-accent); color: #fff; cursor: pointer; }
+#shell .btn.ghost { background: transparent; color: var(--sh-accent); }
+#shell .btn:disabled { opacity: 0.6; }
