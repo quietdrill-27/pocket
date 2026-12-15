@@ -5,7 +5,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "1.0.1";
+  var VERSION = "1.1.0";
   var API = "https://api.github.com";
   var DB_NAME = "pocket";
   var TRACKED = ["data/", "inbox/", "config/"];
@@ -136,6 +136,10 @@
   var syncing = null;
   var syncAgain = false;
   var revs = {};           // path -> local edit counter (in memory)
+  var etags = {};          // GET path -> {etag, json}: unchanged answers (304) are free
+  var lastHead = null;     // repository commit the phone last matched
+  var appUpdateSeen = null;
+  var conflictInfo = [];   // fields changed on the phone and in GitHub, kept until cleared
 
   function emit(ev, payload) { (listeners[ev] || []).slice().forEach(function (f) { try { f(payload); } catch (e) { console.error(e); } }); }
   function on(ev, f) { (listeners[ev] = listeners[ev] || []).push(f); return function () { listeners[ev] = (listeners[ev] || []).filter(function (g) { return g !== f; }); }; }
@@ -145,31 +149,53 @@
   function countPending() {
     return Promise.all([fileAll(), logAll()]).then(function (r) {
       var n = r[0].filter(function (f) { return f.dirty; }).length;
-      return { files: n, changes: r[1].length };
+      var inbox = r[0].filter(function (f) { return !f.deleted && f.path.indexOf("inbox/pending/") === 0 && f.value && f.value.status === "pending"; }).length;
+      var oldest = r[1].reduce(function (m, l) { return !m || l.ts < m ? l.ts : m; }, null);
+      return { files: n, changes: r[1].length, inbox: inbox, oldest: oldest };
     });
   }
   function refreshPending() {
     return countPending().then(function (c) {
       var st = status.state;
       if (st !== "syncing" && st !== "locked") st = !navigator.onLine ? "offline" : (c.changes || c.files) ? "pending" : (status.error ? "error" : "synced");
-      setStatus({ pending: c.changes || c.files, state: st });
+      setStatus({ pending: c.changes || c.files, state: st, oldestWaiting: (c.changes || c.files) ? c.oldest : null, inboxWaiting: c.inbox });
+      setBadge((c.changes || c.files) + c.inbox);
     });
   }
 
+  // Number on the Home Screen icon: changes waiting plus new trades to review.
+  function setBadge(n) {
+    try {
+      if (cfg && cfg.badge === false) n = 0;
+      if (n > 0 && navigator.setAppBadge) navigator.setAppBadge(n).catch(function () {});
+      else if (navigator.clearAppBadge) navigator.clearAppBadge().catch(function () {});
+    } catch (e) { /* not supported */ }
+  }
+
   // ---------- GitHub ----------
-  function gh(method, path, body, extraHeaders) {
+  function gh(method, path, body, extraHeaders, raw) {
     var h = { "Authorization": "Bearer " + cfg.token, "Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
     if (body !== undefined) h["Content-Type"] = "application/json";
     Object.keys(extraHeaders || {}).forEach(function (k) { h[k] = extraHeaders[k]; });
     return fetch(API + path, { method: method, headers: h, body: body === undefined ? undefined : JSON.stringify(body), cache: "no-store" }).then(function (r) {
       var exp = r.headers.get("github-authentication-token-expiration");
       if (exp && cfg && cfg.tokenExpires !== exp) { cfg.tokenExpires = exp; persistCfg(); }
+      if (raw && r.status === 304) return { notModified: true };
       if (r.status === 204) return null;
       return r.text().then(function (t) {
         var j = null; try { j = t ? JSON.parse(t) : null; } catch (e) { j = t; }
         if (!r.ok) { var err = new Error((j && j.message) || ("GitHub " + r.status)); err.status = r.status; throw err; }
-        return j;
+        return raw ? { json: j, etag: r.headers.get("etag") } : j;
       });
+    });
+  }
+  // GET that asks "changed since last time?"; GitHub answers 304 for free.
+  function ghCached(path) {
+    var c = etags[path];
+    return gh("GET", path, undefined, c ? { "If-None-Match": c.etag } : undefined, true).then(function (res) {
+      if (res && res.notModified && c) return clone(c.json);
+      if (res && res.etag) etags[path] = { etag: res.etag, json: clone(res.json) };
+      return res ? res.json : null;
     });
   }
   function repoPath() { return "/repos/" + encodeURIComponent(cfg.owner) + "/" + encodeURIComponent(cfg.repo); }
@@ -196,8 +222,8 @@
     if (!navigator.onLine) { setStatus({ state: "offline" }); return refreshPending().then(getStatus); }
     setStatus({ state: "syncing", error: null });
     syncing = runSync(opts || {}, 0).then(function (r) {
-      var c = r.conflicts || [];
-      setStatus({ lastSync: new Date().toISOString(), error: null, conflicts: c, state: "synced" });
+      if (r.details && r.details.length) { conflictInfo = conflictInfo.concat(r.details).slice(-30); kvSet("conflicts", conflictInfo); }
+      setStatus({ lastSync: new Date().toISOString(), error: null, conflicts: conflictInfo.map(function (x) { return x.path; }), state: "synced" });
       kvSet("lastSync", status.lastSync);
       if (r.changed.length) emit("remote", r.changed);
       if (r.appUpdate) emit("app-update", r.appUpdate);
@@ -215,17 +241,24 @@
   }
 
   function runSync(opts, attempt) {
-    var head, baseTree, remote = {}, changed = [], conflicts = [], appUpdate = null;
-    return gh("GET", repoPath() + "/git/ref/heads/" + encodeURIComponent(cfg.branch || "main")).then(function (ref) {
+    var head, baseTree, remote = {}, changed = [], conflicts = [], details = [], appUpdate = null, quiet = false;
+    return ghCached(repoPath() + "/git/ref/heads/" + encodeURIComponent(cfg.branch || "main")).then(function (ref) {
       head = ref.object.sha;
+      if (head !== lastHead || appUpdateSeen) return null;
+      return countPending().then(function (c) { quiet = !c.files && !c.changes; });
+    }).then(function () {
+      if (quiet) return { quiet: true };
       return gh("GET", repoPath() + "/git/commits/" + head);
     }).then(function (c) {
+      if (c && c.quiet) return c;
       baseTree = c.tree.sha;
       return gh("GET", repoPath() + "/git/trees/" + baseTree + "?recursive=1");
     }).then(function (tree) {
+      if (quiet) return;
       (tree.tree || []).forEach(function (e) { if (e.type === "blob") remote[e.path] = e.sha; });
       return Promise.all([fileAll(), kvGet("appSha")]);
     }).then(function (r) {
+      if (quiet) return;
       var local = {}; r[0].forEach(function (f) { local[f.path] = f; });
       if (remote[APP_PATH] && r[1] !== remote[APP_PATH]) appUpdate = remote[APP_PATH];
       var jobs = [];
@@ -242,7 +275,12 @@
               return filePut({ path: p, value: val, base: val, sha: remote[p], dirty: false, deleted: false });
             }
             if (f.deleted) return filePut(Object.assign({}, f, { sha: remote[p], base: val }));
+            var before = conflicts.length;
             var merged = merge3(f.base, f.value, val, conflicts, p);
+            conflicts.slice(before).forEach(function (cp) {
+              var whole = cp === p;
+              details.push({ path: cp, file: p, at: new Date().toISOString(), whole: whole, remote: whole ? clone(val) : undefined, local: whole ? clone(f.value) : undefined });
+            });
             changed.push(p);
             return filePut(Object.assign({}, f, { value: merged, base: val, sha: remote[p] }));
           });
@@ -255,14 +293,17 @@
         else if (f.deleted) jobs.push(function () { return fileDel(p); });
         else jobs.push(function () { return filePut(Object.assign({}, f, { sha: null, base: undefined })); });
       });
-      // a few at a time, to stay gentle on the API
+      // a few at a time, to stay gentle on the API (GitHub asks for few parallel calls)
       var i = 0;
-      function next() { if (i >= jobs.length) return Promise.resolve(); var batch = jobs.slice(i, i + 6); i += 6; return Promise.all(batch.map(function (j) { return j(); })).then(next); }
+      function next() { if (i >= jobs.length) return Promise.resolve(); var batch = jobs.slice(i, i + 3); i += 3; return Promise.all(batch.map(function (j) { return j(); })).then(next); }
       return next();
     }).then(function () {
+      if (quiet) return null;
       return push(head, baseTree, remote);
     }).then(function (res) {
-      return { changed: changed, conflicts: conflicts, appUpdate: appUpdate, pushed: res };
+      if (!quiet) { lastHead = res && res.sha ? res.sha : head; kvSet("lastHead", lastHead); }
+      if (appUpdate) appUpdateSeen = appUpdate;
+      return { changed: changed, conflicts: conflicts, details: details, appUpdate: quiet ? appUpdateSeen : appUpdate, pushed: res };
     }).catch(function (e) {
       if (e && e.retry && attempt < 3) return runSync(opts, attempt + 1);
       throw e;
@@ -270,7 +311,7 @@
   }
 
   function push(head, baseTree, remote) {
-    var files, logs, startRevs = {};
+    var files, logs, startRevs = {}, pushedSha = null;
     return Promise.all([fileAll(), logAll()]).then(function (r) {
       files = r[0].filter(function (f) { return f.dirty; });
       logs = r[1];
@@ -308,6 +349,7 @@
           var a = author();
           return gh("POST", repoPath() + "/git/commits", { message: msg.slice(0, 4000), tree: t.sha, parents: [head], author: a, committer: a });
         }).then(function (c) {
+          pushedSha = c.sha;
           return gh("PATCH", repoPath() + "/git/refs/heads/" + encodeURIComponent(cfg.branch || "main"), { sha: c.sha, force: false }).catch(function (e) {
             if (e.status === 422 || e.status === 409) { e.retry = true; }
             throw e;
@@ -327,7 +369,7 @@
               if (t2 && t2.sha) return filePut(Object.assign({}, cur, { sha: t2.sha, dirty: false, binary: undefined, binaryPushed: true }));
               return gitSha(t2.text).then(function (sha) { return filePut(Object.assign({}, cur, { sha: sha, base: clone(cur.value), dirty: false })); });
             });
-          })).then(function () { return logClear(logs.map(function (l) { return l.id; })); });
+          })).then(function () { return logClear(logs.map(function (l) { return l.id; })); }).then(function () { return { sha: pushedSha }; });
         });
       });
     });
@@ -407,6 +449,25 @@
       return new Promise(function (res) { var r = indexedDB.deleteDatabase(DB_NAME); r.onsuccess = r.onerror = r.onblocked = function () { res(); }; });
     });
   }
+  function storageInfo() {
+    var st = navigator.storage || {};
+    return Promise.all([st.persisted ? st.persisted().catch(function () { return null; }) : null, st.estimate ? st.estimate().catch(function () { return null; }) : null]).then(function (r) {
+      return { persisted: r[0], usage: r[1] && r[1].usage, quota: r[1] && r[1].quota };
+    });
+  }
+  function askPersist() { try { return navigator.storage && navigator.storage.persist ? navigator.storage.persist() : Promise.resolve(false); } catch (e) { return Promise.resolve(false); } }
+  function getConflicts() { return clone(conflictInfo); }
+  function clearConflicts(i) {
+    conflictInfo = i === undefined ? [] : conflictInfo.filter(function (x, n) { return n !== i; });
+    setStatus({ conflicts: conflictInfo.map(function (x) { return x.path; }) });
+    return kvSet("conflicts", conflictInfo);
+  }
+  // A whole-file conflict (a single value like cash) can take GitHub's value.
+  function useRemote(i) {
+    var c = conflictInfo[i];
+    if (!c || !c.whole) return Promise.reject(new Error("Only a single value can be switched here."));
+    return put(c.file, c.remote, "Sync conflict: kept GitHub's value for " + c.file).then(function () { emit("remote", [c.file]); return clearConflicts(i); });
+  }
   function settings() { return Object.assign({}, cfg || {}, { token: cfg && cfg.token ? "set" : "" }); }
   function setSettings(p) {
     Object.keys(p).forEach(function (k) { if (k !== "token") cfg[k] = p[k]; });
@@ -475,6 +536,39 @@
       return crypto.subtle.decrypt({ name: "AES-GCM", iv: new Uint8Array(cfg.tokenEnc.iv) }, key, new Uint8Array(cfg.tokenEnc.ct));
     }).then(function (pt) { cfg.token = new TextDecoder().decode(pt); });
   }
+
+  // Lock the whole app again after time away (only when the Face ID lock is on).
+  // While the app is in the background a cover hides the numbers from the
+  // app switcher.
+  var hiddenAt = null, relockEl = null, relockNeeded = false;
+  function lockOn() { return cfg && cfg.lockMode === "passkey" && cfg.tokenEnc && cfg.lockCred; }
+  function showRelock(needFace) {
+    if (!lockOn()) return;
+    relockNeeded = relockNeeded || !!needFace;
+    if (!relockEl) {
+      relockEl = document.createElement("div");
+      relockEl.id = "relock";
+      document.body.appendChild(relockEl);
+    }
+    relockEl.innerHTML = '<div class="card"><img src="icons/icon-192.png" alt="" class="logo"><h1>Pocket</h1>' + (relockNeeded ? '<p>Locked.</p><button id="relock-btn" class="btn">Unlock with Face ID</button><p class="err" id="relock-err"></p>' : "") + "</div>";
+    relockEl.hidden = false;
+    var root = document.getElementById("root"); if (root) root.setAttribute("aria-hidden", "true");
+    var b = document.getElementById("relock-btn");
+    if (b) b.onclick = function () {
+      prfKey(cfg.lockCred).then(function () { relockNeeded = false; hideRelock(); }, function (e) { var x = document.getElementById("relock-err"); if (x) x.textContent = e.message || "Not unlocked."; });
+    };
+  }
+  function hideRelock() {
+    if (relockNeeded || !relockEl) return;
+    relockEl.hidden = true;
+    var root = document.getElementById("root"); if (root) root.removeAttribute("aria-hidden");
+  }
+  document.addEventListener("visibilitychange", function () {
+    if (!lockOn() || !screen || !screen.hidden) return;
+    if (document.visibilityState === "hidden") { hiddenAt = Date.now(); showRelock(false); return; }
+    var mins = cfg.relockMin === undefined ? 5 : Number(cfg.relockMin);
+    if (hiddenAt && mins >= 0 && Date.now() - hiddenAt >= mins * 60000) showRelock(true); else hideRelock();
+  });
 
   // ---------- app loading ----------
   function runApp(code) {
@@ -563,6 +657,8 @@
   function boot2() {
     kvGet("appCode").then(function (code) {
       kvGet("lastSync").then(function (t) { status.lastSync = t || null; });
+      kvGet("lastHead").then(function (h) { lastHead = lastHead || h || null; });
+      kvGet("conflicts").then(function (c) { if (Array.isArray(c) && c.length) { conflictInfo = c; setStatus({ conflicts: c.map(function (x) { return x.path; }) }); } });
       if (code) return start(code);
       if (!navigator.onLine) return showError("Connect to the internet once to finish setting up.");
       return fetchApp().then(start, function (e) { showError(e.message || "Couldn't load the app."); });
@@ -589,7 +685,9 @@
     recentLog: recentLog, pendingLog: pendingLog,
     exportAll: exportAll, importAll: importAll, clearLocal: clearLocal,
     settings: settings, setSettings: setSettings, replaceToken: replaceToken,
-    enableLock: enableLock, disableLock: disableLock,
+    enableLock: enableLock, disableLock: disableLock, lockNow: function () { showRelock(true); },
+    storageInfo: storageInfo, askPersist: askPersist,
+    conflicts: getConflicts, clearConflicts: clearConflicts, useRemote: useRemote,
     updateApp: updateApp,
     forget: function () { return kvDel("cfg").then(function () { return kvDel("appCode"); }).then(function () { location.reload(); }); },
     _merge3: merge3,

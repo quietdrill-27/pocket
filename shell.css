@@ -15,3 +15,11 @@ html, body { margin: 0; background: var(--sh-bg); color: var(--sh-text); font-fa
 #shell .btn { font: inherit; font-size: 16px; font-weight: 600; padding: 13px; border-radius: 12px; border: 0; background: var(--sh-accent); color: #fff; cursor: pointer; }
 #shell .btn.ghost { background: transparent; color: var(--sh-accent); }
 #shell .btn:disabled { opacity: 0.6; }
+#relock { position: fixed; inset: 0; z-index: 2147483000; background: var(--sh-bg); display: flex; align-items: center; justify-content: center; padding: env(safe-area-inset-top) 16px env(safe-area-inset-bottom); box-sizing: border-box; }
+#relock[hidden] { display: none; }
+#relock .card { width: 100%; max-width: 380px; background: var(--sh-card); border-radius: 20px; padding: 28px 22px; box-shadow: 0 10px 30px rgba(16,24,40,0.08); display: flex; flex-direction: column; gap: 12px; box-sizing: border-box; }
+#relock .logo { width: 64px; height: 64px; border-radius: 15px; align-self: center; }
+#relock h1 { margin: 0; text-align: center; font-size: 22px; }
+#relock p { margin: 0; text-align: center; }
+#relock .err { color: var(--sh-err); font-size: 14px; }
+#relock .btn { font: inherit; font-size: 16px; font-weight: 600; padding: 13px; border-radius: 12px; border: 0; background: var(--sh-accent); color: #fff; }
