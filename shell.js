@@ -5,7 +5,7 @@
 (function () {
   "use strict";
 
-  var VERSION = "1.0.0";
+  var VERSION = "1.0.1";
   var API = "https://api.github.com";
   var DB_NAME = "pocket";
   var TRACKED = ["data/", "inbox/", "config/"];
@@ -125,6 +125,9 @@
     conflicts.push(path);
     return clone(local);
   }
+
+  // Pasted tokens can carry spaces, line breaks or invisible characters.
+  function cleanToken(t) { return String(t || "").replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, "").replace(/^["'`]+|["'`]+$/g, ""); }
 
   // ---------- state ----------
   var cfg = null;          // {owner, repo, branch, token, login, uid, ...}
@@ -410,7 +413,7 @@
     return persistCfg().then(function () { emit("settings", settings()); return settings(); });
   }
   function replaceToken(token) {
-    var old = cfg.token; cfg.token = token.trim();
+    var old = cfg.token; cfg.token = cleanToken(token);
     return gh("GET", repoPath()).then(function (r) {
       if (!r.permissions || !r.permissions.push) throw new Error("This token can read but not write the repository.");
       return persistCfg();
@@ -521,7 +524,9 @@
       var f = ev.target, parts = f.repo.value.trim().replace(/^https?:\/\/github\.com\//, "").replace(/\.git$/, "").split("/");
       if (parts.length !== 2 || !parts[0] || !parts[1]) return showUnlock({ repo: f.repo.value, branch: f.branch.value }, "Write the repository as owner/name.");
       var btn = f.querySelector("button"); btn.disabled = true; btn.textContent = "Checking…";
-      cfg = { owner: parts[0], repo: parts[1], branch: f.branch.value.trim() || "main", token: f.token.value.trim(), autoSync: true, syncDelaySec: 4 };
+      var tok = cleanToken(f.token.value);
+      if (!/^(github_pat_|ghp_)[A-Za-z0-9_]+$/.test(tok)) { btn.disabled = false; btn.textContent = "Unlock"; return showUnlock({ repo: f.repo.value, branch: f.branch.value }, "That doesn't look like a GitHub token. It should start with github_pat_ and be one long line with no spaces (about 93 characters; this one has " + tok.length + ")."); }
+      cfg = { owner: parts[0], repo: parts[1], branch: f.branch.value.trim() || "main", token: tok, autoSync: true, syncDelaySec: 4 };
       gh("GET", repoPath()).then(function (r) {
         if (!r.private) throw new Error("That repository is public. Use the private one.");
         if (!r.permissions || !r.permissions.push) throw new Error("This token can read but not write the repository. Give it Contents: Read and write.");
@@ -535,7 +540,7 @@
         setStatus({ state: "pending" });
         start(code);
       }).catch(function (e) {
-        var msg = e.status === 401 ? "GitHub didn't accept that token." : e.status === 404 ? "Repository not found, or the token can't reach it." : (e.message || "Couldn't unlock.");
+        var msg = e.status === 401 ? "GitHub didn't accept that token (" + tok.slice(0, 15) + "…, " + tok.length + " characters). Check it was copied whole, has not expired, and was not deleted or regenerated." : e.status === 404 ? "Repository not found, or the token can't reach it." : (e.message || "Couldn't unlock.");
         cfg = null;
         showUnlock({ repo: parts.join("/"), branch: f.branch.value }, msg);
       });
